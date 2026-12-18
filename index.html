@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0e1116">
-<title>AUTO-v1</title>
+<title>AUTO-v2</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; padding: 0; background: #0e1116; color: #e8edf2;
@@ -19,7 +19,12 @@
   #gps.warn .dot { background: #f1c40f; }
   #gps.bad .dot { background: #e74c3c; }
 
-  #boton { display: block; width: 100%; height: 46vh; min-height: 230px; margin: 14px 0; border: 0;
+  #ruta { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px;
+    padding: 10px 14px; border-radius: 12px; background: #1a2028; font-size: 16px; line-height: 1.3; }
+  #ruta.pausa { background: #4a3a14; }
+  #ruta button { flex: none; font-size: 16px; padding: 10px 14px; }
+
+  #boton { display: block; width: 100%; height: 40vh; min-height: 210px; margin: 12px 0; border: 0;
     border-radius: 28px; background: #1e7f4f; color: #fff; font-size: 34px; font-weight: 700;
     line-height: 1.2; padding: 16px; text-align: center; cursor: pointer; }
   #boton small { display: block; font-size: 20px; font-weight: 400; margin-top: 10px; opacity: .85; }
@@ -55,11 +60,13 @@
 </head>
 <body>
 
-<h1>AUTO-v1 · Zonas y ejercicios</h1>
+<h1>AUTO-v2 · Ruta y checkpoints</h1>
 
 <div id="gps" class="bad"><span class="dot"></span><span id="gpsTxt">Buscando el GPS…</span></div>
 
-<button id="boton" type="button">TOCA Y HABLA<small>Se guarda con la hora y el sitio</small></button>
+<div id="ruta"><span id="rutaTxt">Ruta: esperando GPS…</span><button id="pausa" class="sec" type="button">Pausar</button></div>
+
+<button id="boton" type="button">TOCA Y HABLA<small>Checkpoint: se guarda con la hora y el sitio</small></button>
 
 <div id="vivo" aria-live="polite">Listo para anotar.</div>
 
@@ -69,7 +76,7 @@
   <button id="guardarTexto" class="sec grande" type="button">Guardar este texto</button>
 </details>
 
-<h2 id="titulo">Anotaciones de hoy</h2>
+<h2 id="titulo">Checkpoints de hoy</h2>
 <div id="lista"></div>
 
 <button id="exportar" class="sec grande" type="button">Descargar para Excel</button>
@@ -79,16 +86,37 @@
 (function () {
   'use strict';
 
-  var CLAVE = 'auto-v1-anotaciones';
-  var entradas = [];
-  var fix = null;            // último punto GPS
+  var CLAVE = 'auto-v1-anotaciones';   // checkpoints: misma clave que la v1, así se conservan los de antes
+  var CLAVE_RUTA = 'auto-v2-ruta';     // puntos automáticos de la ruta
+  var INTERVALO_MS = 20000;            // un punto automático como mínimo cada 20 s...
+  var DIST_MIN_M = 15;                 // ...y solo si te has movido al menos unos 15 m
+  var PREC_MAX_M = 100;                // se ignoran lecturas peores de ±100 m
+  var SALTO_MAX_MS = 180000;           // para los km: no se une un punto con otro si pasaron más de 3 min
+
+  var entradas = [];         // checkpoints
+  var ruta = [];             // puntos automáticos: [ms, lat, lng, precisión, km/h o null]
+  var ultimoReg = null;      // último punto automático guardado
+  var kmTotal = 0;
+  var grabando = true;
+  var fix = null;            // última lectura del GPS
   var escuchando = false;
   var rec = null;
   var bloqueo = null;
   var almacenOk = true;
+  var tick = 0;
 
   var $ = function (id) { return document.getElementById(id); };
   var boton = $('boton'), vivo = $('vivo'), lista = $('lista'), gpsBox = $('gps'), gpsTxt = $('gpsTxt');
+  var rutaBox = $('ruta'), rutaTxt = $('rutaTxt'), pausa = $('pausa');
+
+  /* ---------- distancia entre dos puntos (metros) ---------- */
+  function distM(la1, lo1, la2, lo2) {
+    var R = 6371000, r = Math.PI / 180;
+    var dLa = (la2 - la1) * r, dLo = (lo2 - lo1) * r;
+    var a = Math.sin(dLa / 2) * Math.sin(dLa / 2) +
+      Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin(dLo / 2) * Math.sin(dLo / 2);
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
 
   /* ---------- guardado en el móvil ---------- */
   function cargar() {
@@ -97,10 +125,24 @@
       entradas = s ? JSON.parse(s) : [];
       if (!Array.isArray(entradas)) entradas = [];
     } catch (e) { entradas = []; almacenOk = false; }
+    try {
+      var r = localStorage.getItem(CLAVE_RUTA);
+      ruta = r ? JSON.parse(r) : [];
+      if (!Array.isArray(ruta)) ruta = [];
+    } catch (e) { ruta = []; almacenOk = false; }
+    kmTotal = 0;
+    for (var i = 1; i < ruta.length; i++) {
+      if (ruta[i][0] - ruta[i - 1][0] <= SALTO_MAX_MS) kmTotal += distM(ruta[i - 1][1], ruta[i - 1][2], ruta[i][1], ruta[i][2]) / 1000;
+    }
+    ultimoReg = ruta.length ? ruta[ruta.length - 1] : null;
   }
   function persistir() {
     try { localStorage.setItem(CLAVE, JSON.stringify(entradas)); }
     catch (e) { almacenOk = false; mensaje('Ojo: este navegador no deja guardar. Descarga el archivo cuanto antes.', true); }
+  }
+  function persistirRuta() {
+    try { localStorage.setItem(CLAVE_RUTA, JSON.stringify(ruta)); }
+    catch (e) { almacenOk = false; mensaje('Ojo: este navegador no deja guardar la ruta. Descarga el archivo cuanto antes.', true); }
   }
 
   /* ---------- utilidades ---------- */
@@ -114,8 +156,42 @@
   }
   function vibrar() { try { if (navigator.vibrate) navigator.vibrate(120); } catch (e) {} }
 
+  /* ---------- ruta automática ---------- */
+  function registrarRuta(p) {
+    if (!grabando) return;
+    var acc = p.coords.accuracy;
+    if (!(acc <= PREC_MAX_M)) return;
+    var t = p.timestamp || Date.now();
+    var lat = p.coords.latitude, lng = p.coords.longitude;
+    var sp = p.coords.speed;
+    var v = (sp !== null && sp !== undefined && !isNaN(sp)) ? Math.round(sp * 3.6 * 10) / 10 : null;
+    if (ultimoReg) {
+      if (t - ultimoReg[0] < INTERVALO_MS) return;
+      var d = distM(ultimoReg[1], ultimoReg[2], lat, lng);
+      if (d < Math.max(DIST_MIN_M, acc / 2)) return;
+      if (t - ultimoReg[0] <= SALTO_MAX_MS) kmTotal += d / 1000;
+    }
+    var r = [t, +lat.toFixed(6), +lng.toFixed(6), Math.round(acc), v];
+    ruta.push(r);
+    ultimoReg = r;
+    persistirRuta();
+    pintarRuta();
+  }
+  function pintarRuta() {
+    var t = grabando ? 'Ruta: grabando' : 'Ruta: EN PAUSA';
+    t += ' · ' + ruta.length + ' puntos · ≈ ' + kmTotal.toFixed(1).replace('.', ',') + ' km';
+    t += (bloqueo && !bloqueo.released) ? ' · pantalla fija' : ' · pantalla NO fija';
+    rutaTxt.textContent = t;
+    pausa.textContent = grabando ? 'Pausar' : 'Reanudar';
+    rutaBox.className = grabando ? '' : 'pausa';
+  }
+  pausa.addEventListener('click', function () { grabando = !grabando; pintarRuta(); });
+
   /* ---------- GPS ---------- */
   function estadoGps() {
+    tick++;
+    if (tick % 30 === 0) mantenerPantalla();
+    pintarRuta();
     if (!fix) return;
     var edad = Math.round((Date.now() - fix.t) / 1000);
     var prec = Math.round(fix.acc);
@@ -137,8 +213,11 @@
       return;
     }
     navigator.geolocation.watchPosition(function (p) {
-      fix = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() };
+      var sp = p.coords.speed;
+      fix = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: Date.now(),
+        v: (sp !== null && sp !== undefined && !isNaN(sp)) ? Math.round(sp * 3.6 * 10) / 10 : null };
       estadoGps();
+      registrarRuta(p);
     }, function (e) {
       gpsBox.className = 'bad';
       if (e.code === 1) gpsTxt.textContent = 'Sin permiso de ubicación. Permítelo en el navegador.';
@@ -148,15 +227,15 @@
     setInterval(estadoGps, 1000);
   }
   function puntoAhora() {
-    if (fix && Date.now() - fix.t <= 60000) return { lat: fix.lat, lng: fix.lng, acc: fix.acc };
+    if (fix && Date.now() - fix.t <= 60000) return { lat: fix.lat, lng: fix.lng, acc: fix.acc, v: fix.v };
     return null;
   }
 
   /* ---------- pantalla encendida ---------- */
   function mantenerPantalla() {
     try {
-      if (navigator.wakeLock && navigator.wakeLock.request) {
-        navigator.wakeLock.request('screen').then(function (l) { bloqueo = l; }).catch(function () {});
+      if (navigator.wakeLock && navigator.wakeLock.request && (!bloqueo || bloqueo.released)) {
+        navigator.wakeLock.request('screen').then(function (l) { bloqueo = l; pintarRuta(); }).catch(function () {});
       }
     } catch (e) {}
   }
@@ -164,7 +243,7 @@
     if (document.visibilityState === 'visible') mantenerPantalla();
   });
 
-  /* ---------- guardar una anotación ---------- */
+  /* ---------- guardar un checkpoint ---------- */
   function guardar(inst, texto) {
     var p = inst.punto;
     var e = {
@@ -173,6 +252,7 @@
       lat: p ? p.lat : null,
       lng: p ? p.lng : null,
       acc: p ? Math.round(p.acc) : null,
+      vel: p ? p.v : null,
       texto: texto
     };
     entradas.unshift(e);
@@ -200,7 +280,7 @@
       boton.innerHTML = 'ESCUCHANDO…<small>Toca para terminar</small>';
     } else {
       boton.className = '';
-      boton.innerHTML = 'TOCA Y HABLA<small>Se guarda con la hora y el sitio</small>';
+      boton.innerHTML = 'TOCA Y HABLA<small>Checkpoint: se guarda con la hora y el sitio</small>';
     }
   }
 
@@ -266,10 +346,10 @@
     c.value = '';
   });
 
-  /* ---------- lista ---------- */
+  /* ---------- lista de checkpoints ---------- */
   function pintar() {
-    $('titulo').textContent = 'Anotaciones guardadas (' + entradas.length + ')';
-    if (!entradas.length) { lista.innerHTML = '<div id="vacio">Todavía no hay ninguna.</div>'; return; }
+    $('titulo').textContent = 'Checkpoints guardados (' + entradas.length + ')';
+    if (!entradas.length) { lista.innerHTML = '<div id="vacio">Todavía no hay ninguno.</div>'; return; }
     var h = '';
     var tope = Math.min(entradas.length, 100);
     for (var i = 0; i < tope; i++) {
@@ -280,7 +360,7 @@
         '<div class="acc"><button class="sec" type="button" data-ed="' + e.id + '">Corregir</button>' +
         '<button class="sec" type="button" data-bo="' + e.id + '">Borrar</button></div></div>';
     }
-    if (entradas.length > tope) h += '<div id="vacio">Se muestran las ' + tope + ' últimas. Todas van en el archivo.</div>';
+    if (entradas.length > tope) h += '<div id="vacio">Se muestran los ' + tope + ' últimos. Todos van en el archivo.</div>';
     lista.innerHTML = h;
   }
   lista.addEventListener('click', function (ev) {
@@ -296,7 +376,7 @@
         }
       }
     } else if (bo) {
-      if (window.confirm('¿Borrar esta anotación?')) borrar(bo);
+      if (window.confirm('¿Borrar este checkpoint?')) borrar(bo);
     }
   });
 
@@ -307,28 +387,41 @@
     return '"' + s.replace(/"/g, '""') + '"';
   }
   function coma(n) { return n.toFixed(6).replace('.', ','); }
+  function comaV(v) { return (v === null || v === undefined) ? '' : v.toFixed(1).replace('.', ','); }
 
   function construirCsv() {
-    var filas = ['Fecha;Hora;Latitud;Longitud;Precisión (m);Texto;Mapa'];
-    var orden = entradas.slice().reverse();   // de más antigua a más reciente
-    for (var i = 0; i < orden.length; i++) {
-      var e = orden[i], d = new Date(e.ts);
-      var tiene = e.lat !== null && e.lng !== null;
+    var filas = ['Tipo;Fecha;Hora;Latitud;Longitud;Precisión (m);Velocidad (km/h);Texto;Mapa'];
+    var todos = [], i;
+    for (i = 0; i < entradas.length; i++) {
+      var e = entradas[i];
+      todos.push({ t: new Date(e.ts).getTime(), tipo: 'checkpoint', lat: e.lat, lng: e.lng, acc: e.acc,
+        v: (e.vel === undefined ? null : e.vel), texto: e.texto });
+    }
+    for (i = 0; i < ruta.length; i++) {
+      var r = ruta[i];
+      todos.push({ t: r[0], tipo: 'ruta', lat: r[1], lng: r[2], acc: r[3], v: r[4], texto: '' });
+    }
+    todos.sort(function (a, b) { return a.t - b.t; });   // de más antiguo a más reciente
+    for (i = 0; i < todos.length; i++) {
+      var x = todos[i], d = new Date(x.t);
+      var tiene = x.lat !== null && x.lng !== null;
       filas.push([
+        x.tipo,
         fechaTxt(d),
         horaTxt(d),
-        tiene ? coma(e.lat) : '',
-        tiene ? coma(e.lng) : '',
-        tiene ? e.acc : '',
-        celda(e.texto),
-        tiene ? 'https://www.google.com/maps?q=' + e.lat.toFixed(6) + ',' + e.lng.toFixed(6) : ''
+        tiene ? coma(x.lat) : '',
+        tiene ? coma(x.lng) : '',
+        tiene ? x.acc : '',
+        comaV(x.v),
+        x.texto === '' ? '' : celda(x.texto),
+        tiene ? 'https://www.google.com/maps?q=' + x.lat.toFixed(6) + ',' + x.lng.toFixed(6) : ''
       ].join(';'));
     }
     return '\ufeff' + filas.join('\r\n') + '\r\n';
   }
 
   $('exportar').addEventListener('click', function () {
-    if (!entradas.length) { mensaje('No hay nada que descargar todavía.', true); return; }
+    if (!entradas.length && !ruta.length) { mensaje('No hay nada que descargar todavía.', true); return; }
     var d = new Date();
     var nombre = 'anotaciones-' + d.getFullYear() + '-' + dos(d.getMonth() + 1) + '-' + dos(d.getDate()) + '.csv';
     var blob = new Blob([construirCsv()], { type: 'text/csv;charset=utf-8' });
@@ -337,13 +430,14 @@
     a.href = url; a.download = nombre;
     document.body.appendChild(a); a.click();
     setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 1500);
-    mensaje('Archivo «' + nombre + '» descargado (mira en Descargas).');
+    mensaje('Archivo «' + nombre + '» descargado (mira en Descargas): ' + entradas.length + ' checkpoints y ' + ruta.length + ' puntos de ruta.');
   });
 
   $('vaciar').addEventListener('click', function () {
-    if (!entradas.length) return;
-    if (window.confirm('Se borrarán las ' + entradas.length + ' anotaciones de este móvil. ¿Ya descargaste el archivo?')) {
-      entradas = []; persistir(); pintar(); mensaje('Todo vaciado.');
+    if (!entradas.length && !ruta.length) return;
+    if (window.confirm('Se borrarán los ' + entradas.length + ' checkpoints y los ' + ruta.length + ' puntos de ruta de este móvil. ¿Ya descargaste el archivo?')) {
+      entradas = []; ruta = []; ultimoReg = null; kmTotal = 0;
+      persistir(); persistirRuta(); pintar(); pintarRuta(); mensaje('Todo vaciado.');
     }
   });
 
@@ -351,6 +445,7 @@
   cargar();
   pintar();
   pintarBoton();
+  pintarRuta();
   arrancarGps();
   mantenerPantalla();
   if (!SR) mensaje('Este navegador no dicta por voz. Abre la página en Chrome.', true);
